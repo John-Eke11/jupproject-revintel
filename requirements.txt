@@ -1,0 +1,7 @@
+fastapi
+uvicorn[standard]
+anthropic
+psycopg2-binary
+langgraph
+tavily-python
+python-dotenv
