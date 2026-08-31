@@ -1,7 +1,10 @@
 fastapi
 uvicorn[standard]
-anthropic
-psycopg2-binary
 langgraph
+langgraph-checkpoint-postgres
+langchain
+langchain-core
+langchain-anthropic
+psycopg2-binary
 tavily-python
 python-dotenv

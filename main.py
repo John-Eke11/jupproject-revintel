@@ -1,4 +1,15 @@
+"""Jupiter FastAPI backend.
+
+Endpoints:
+  POST /ask      chat turn, SSE stream -- routed to the SQL (internal-data) or research pipeline
+                 based on force_research
+  GET  /traces   combined trace view across both pipelines
+
+Run:
+  uvicorn main:app --reload
+"""
 import json
+from contextlib import asynccontextmanager
 from typing import Optional
 
 import psycopg2
@@ -9,10 +20,21 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from config import DATABASE_URL
-from agents.sql_agent import stream_run_agent
-from agents.research_agent import stream_research_agent
+import research_graph
+import sql_graph
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Initializes both orchestrators at startup, before the first request.
+    await sql_graph.get_orchestrator()
+    await research_graph.get_orchestrator()
+    yield
+    await sql_graph.close_orchestrator()
+    await research_graph.close_orchestrator()
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,10 +47,8 @@ app.add_middleware(
 class AskRequest(BaseModel):
     question: str
     thread_id: str
-    # Set by the frontend when this message is the user's answer to a prior
-    # `clarify` event — should contain the ORIGINAL question that triggered the
-    # clarification round, so it's preserved in the trace alongside the answer
-    # rather than being overwritten by it.
+    # Set by the frontend when this message answers a prior `clarify` event -- contains the
+    # ORIGINAL question that triggered the clarification round.
     clarification_context: Optional[str] = None
     # When True the request is routed to the research agent (frontend research
     # toggle). When False (default) it goes to the SQL agent.
@@ -72,6 +92,10 @@ def _parse_clarification(question: str, clarification_context: Optional[str]):
         if original:
             print(f"[main] Parsed clarification — original: '{original[:60]}' | context: '{context_block[:60]}'")
             return original, context_block
+        if context_block:
+            # Original question text was empty -- uses the context block as the effective question.
+            print(f"[main] Clarification payload had an empty original question — using context block as the question: '{context_block[:60]}'")
+            return context_block, None
 
     return question, None
 
@@ -79,25 +103,25 @@ def _parse_clarification(question: str, clarification_context: Optional[str]):
 @app.post("/ask")
 async def ask(req: AskRequest):
     if not req.question or not req.question.strip():
-        def _err():
+        async def _err():
             yield _sse("error", {"message": "question must be a non-empty string."})
         return StreamingResponse(_err(), media_type="text/event-stream")
 
     if not req.thread_id or not req.thread_id.strip():
-        def _err():
+        async def _err():
             yield _sse("error", {"message": "thread_id must be a non-empty string."})
         return StreamingResponse(_err(), media_type="text/event-stream")
 
     question, clarification_context = _parse_clarification(req.question, req.clarification_context)
 
-    def event_stream():
+    async def event_stream():
         try:
             if req.force_research:
-                gen = stream_research_agent(question, req.thread_id, clarification_context)
+                gen = research_graph.stream_research_agent(question, req.thread_id, clarification_context)
             else:
-                gen = stream_run_agent(question, req.thread_id)
+                gen = sql_graph.stream_run_agent(question, req.thread_id)
 
-            for event in gen:
+            async for event in gen:
                 yield _sse(event["event_type"], event["payload"])
 
         except Exception as exc:
@@ -109,13 +133,9 @@ async def ask(req: AskRequest):
 
 @app.get("/traces")
 def list_traces(limit: int = 100):
-    """Return full trace rows from both query_traces (sql agent) and
-    research_traces (research agent), each tagged with its agent_type so the
-    frontend can filter and render every column for the selected agent type.
-
-    The two tables have different schemas (different validation/result fields),
-    so we select * from each separately rather than UNION-ing a fixed column
-    set — that way no field is dropped for either agent type."""
+    """Returns trace rows from both query_traces (sql agent) and research_traces (research agent),
+    each tagged with its agent_type. Selects from each table separately -- they have different
+    schemas."""
     try:
         conn = psycopg2.connect(DATABASE_URL)
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
